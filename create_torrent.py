@@ -1,7 +1,9 @@
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
 from pathlib import Path
+import socket
 import threading
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from PIL import Image, ImageEnhance
 import pywinstyles
 from torf import Torrent
@@ -9,6 +11,7 @@ from torf import Torrent
 
 FONT = "Segoe UI"
 KEY = "#000001"
+SHARE_PORT = 8765
 
 
 def fnt(size=13, bold=False):
@@ -16,7 +19,6 @@ def fnt(size=13, bold=False):
 
 
 def hide_corners(widget):
-    """Прячет прямоугольные углы. Не вешать на рамки, внутри которых лежат кнопки."""
     try:
         widget.configure(bg_color=KEY)
     except Exception:
@@ -32,6 +34,17 @@ def hide_corners(widget):
                 pass
 
     widget.after(150, apply)
+
+
+def lan_ip():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+    finally:
+        sock.close()
 
 
 THEMES = {
@@ -101,11 +114,12 @@ class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Torrent Creator")
-        self.geometry("640x520")
-        self.minsize(560, 480)
+        self.geometry("640x560")
+        self.minsize(560, 520)
 
         self.current_theme = "Liquid Glass"
         self.colors = THEMES[self.current_theme]
+        self.mode = "Торрент"
         self.source_path = None
         self.comment_value = ""
         self.trackers_value = (
@@ -117,6 +131,8 @@ class App(ctk.CTk):
         self.bg_image_path = None
         self.bg_photo = None
         self.bg_label = None
+        self.httpd = None
+        self.share_dir = None
 
         ctk.set_appearance_mode("dark")
         self.configure(fg_color=self.colors["bg"])
@@ -127,6 +143,7 @@ class App(ctk.CTk):
 
         self._build()
         self._paint()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build(self):
         c = self.colors
@@ -140,6 +157,13 @@ class App(ctk.CTk):
         self.btn_settings = ctk.CTkButton(top, text="Настройки", width=120, height=36, corner_radius=18, font=fnt(13), bg_color=KEY, command=self.open_settings)
         self.btn_settings.pack(side="right")
         hide_corners(self.btn_settings)
+
+        self.mode_switch = ctk.CTkSegmentedButton(
+            self, values=["Торрент", "Общая папка"], command=self._set_mode,
+            height=36, corner_radius=18, font=fnt(13),
+        )
+        self.mode_switch.set("Торрент")
+        self.mode_switch.pack(fill="x", padx=24, pady=(0, 8))
 
         self.card = ctk.CTkFrame(self, corner_radius=24, fg_color=c["card"], bg_color=KEY)
         self.card.pack(fill="x", padx=24, pady=8)
@@ -157,7 +181,7 @@ class App(ctk.CTk):
         self.btn_clear = ctk.CTkButton(row, text="Очистить", width=110, height=40, corner_radius=20, font=fnt(13), bg_color=c["card"], command=self.clear_source)
         self.btn_clear.pack(side="left")
 
-        self.create_btn = ctk.CTkButton(self, text="Создать торрент", height=50, corner_radius=25, font=fnt(16, True), bg_color=KEY, command=self.start_create)
+        self.create_btn = ctk.CTkButton(self, text="Создать торрент", height=50, corner_radius=25, font=fnt(16, True), bg_color=KEY, command=self.start_action)
         self.create_btn.pack(fill="x", padx=24, pady=(14, 8))
         hide_corners(self.create_btn)
 
@@ -176,6 +200,28 @@ class App(ctk.CTk):
         self.result.configure(state="disabled")
         hide_corners(self.result)
 
+    def _set_result(self, text):
+        self.result.configure(state="normal")
+        self.result.delete("1.0", "end")
+        self.result.insert("1.0", text)
+        self.result.configure(state="disabled")
+
+    def _set_mode(self, value):
+        if value == self.mode:
+            return
+        if self.httpd:
+            self.stop_share()
+        self.mode = value
+        if value == "Торрент":
+            self.create_btn.configure(text="Создать торрент")
+            self._set_result("Здесь появится путь к .torrent и magnet")
+            self.status.configure(text="Готов", text_color=self.colors["dim"])
+        else:
+            self.create_btn.configure(text="Открыть папку в сети")
+            self._set_result("Выбери папку. Остальные в той же Wi-Fi откроют ссылку в браузере.")
+            self.status.configure(text="Папка не раздаётся", text_color=self.colors["dim"])
+        self.progress.set(0)
+
     def _paint(self):
         c = self.colors
         if not self.bg_image_path:
@@ -183,7 +229,11 @@ class App(ctk.CTk):
         self.title_label.configure(text_color=c["text"])
         self.card.configure(fg_color=c["card"])
         self.path_label.configure(text_color=c["text"])
-        self.status.configure(text_color=c["dim"])
+        self.mode_switch.configure(
+            fg_color=c["card"], selected_color=c["accent"],
+            selected_hover_color=c["accent_hover"], unselected_color=c["btn"],
+            unselected_hover_color=c["btn_hover"], text_color=c["text"],
+        )
         for btn in (self.btn_file, self.btn_folder, self.btn_clear):
             btn.configure(fg_color=c["btn"], hover_color=c["btn_hover"], text_color=c["text"], bg_color=c["card"])
         self.btn_settings.configure(fg_color=c["btn"], hover_color=c["btn_hover"], text_color=c["text"])
@@ -219,7 +269,7 @@ class App(ctk.CTk):
     def _update_bg(self):
         try:
             img = Image.open(self.bg_image_path).convert("RGB")
-            w, h = max(self.winfo_width(), 640), max(self.winfo_height(), 520)
+            w, h = max(self.winfo_width(), 640), max(self.winfo_height(), 560)
             ratio = img.width / img.height
             if w / h > ratio:
                 nw, nh = w, int(w / ratio)
@@ -253,10 +303,57 @@ class App(ctk.CTk):
             self.path_label.configure(text=str(self.source_path))
 
     def clear_source(self):
+        if self.httpd:
+            self.stop_share()
         self.source_path = None
         self.path_label.configure(text="Файл или папка не выбраны")
         self.progress.set(0)
         self.status.configure(text="Готов", text_color=self.colors["dim"])
+
+    def start_action(self):
+        if self.mode == "Общая папка":
+            if self.httpd:
+                self.stop_share()
+            else:
+                self.start_share()
+        else:
+            self.start_create()
+
+    def start_share(self):
+        if not self.source_path or not self.source_path.is_dir():
+            messagebox.showwarning("Внимание", "Для общей папки выбери именно папку")
+            return
+        folder = self.source_path.resolve()
+
+        def handler(*args, **kwargs):
+            return SimpleHTTPRequestHandler(*args, directory=str(folder), **kwargs)
+
+        try:
+            httpd = ThreadingHTTPServer(("0.0.0.0", SHARE_PORT), handler)
+        except OSError as e:
+            messagebox.showerror("Порт занят", f"Не удалось открыть порт {SHARE_PORT}\n{e}")
+            return
+
+        self.httpd = httpd
+        self.share_dir = folder
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+        link = f"http://{lan_ip()}:{SHARE_PORT}"
+        self.progress.set(1)
+        self.status.configure(text="Папка открыта в сети", text_color=self.colors["success"])
+        self.create_btn.configure(text="Остановить раздачу")
+        self._set_result(f"{folder}\n\nОткрой на других компьютерах в этой же сети:\n{link}\n\nНа этом компьютере: http://127.0.0.1:{SHARE_PORT}")
+
+    def stop_share(self):
+        httpd = self.httpd
+        self.httpd = None
+        self.share_dir = None
+        if httpd:
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+        self.progress.set(0)
+        self.status.configure(text="Раздача остановлена", text_color=self.colors["dim"])
+        if self.mode == "Общая папка":
+            self.create_btn.configure(text="Открыть папку в сети")
 
     def start_create(self):
         if not self.source_path or not self.source_path.exists():
@@ -291,16 +388,21 @@ class App(ctk.CTk):
                 self.progress.set(1)
                 self.status.configure(text="Готово", text_color=self.colors["success"])
                 self.create_btn.configure(state="normal", text="Создать торрент")
-                self.result.configure(state="normal")
-                self.result.delete("1.0", "end")
-                self.result.insert("1.0", f"{out}\n\n{magnet}")
-                self.result.configure(state="disabled")
+                self._set_result(f"{out}\n\n{magnet}")
 
             self.after(0, finish)
         except Exception as e:
             self.after(0, lambda: messagebox.showerror("Ошибка", str(e)))
             self.after(0, lambda: self.create_btn.configure(state="normal", text="Создать торрент"))
             self.after(0, lambda: self.status.configure(text="Ошибка", text_color=self.colors["error"]))
+
+    def _on_close(self):
+        if self.httpd:
+            try:
+                self.httpd.shutdown()
+            except Exception:
+                pass
+        self.destroy()
 
 
 if __name__ == "__main__":

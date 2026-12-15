@@ -1,0 +1,4 @@
+customtkinter
+pywinstyles
+torf
+Pillow
